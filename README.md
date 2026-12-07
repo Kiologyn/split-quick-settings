@@ -21,8 +21,9 @@ When the mod is disabled, the original button comes back.
 ## Install
 
 1. Install [Windhawk](https://windhawk.net).
-2. Download `split-quick-settings.wh.cpp` from the latest release.
-3. In Windhawk, click **Create a new mod**, replace the code with the file's contents, then click
+2. Open [`split-quick-settings.wh.cpp`](split-quick-settings.wh.cpp) in this repository and copy its
+   contents.
+3. In Windhawk, click **Create a new mod**, replace the code with the copied contents, then click
    **Compile Mod** and **Exit editing mode**.
 
 ## Settings
