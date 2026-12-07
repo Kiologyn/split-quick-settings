@@ -901,8 +901,11 @@ void BuildButton(Tray& t, Kind kind, wf::IInspectable const& item) {
     b.icon = CreateIcon(b);
     Controls::StackPanel content;
     content.Orientation(t.panel.Orientation());
-    content.VerticalAlignment(VerticalAlignment::Center);
-    content.HorizontalAlignment(HorizontalAlignment::Center);
+    // Stretched across the taskbar's thickness, as the system icons are in the original button:
+    // their glyph is centred in that full height.
+    bool horizontal = t.panel.Orientation() == Controls::Orientation::Horizontal;
+    content.VerticalAlignment(horizontal ? VerticalAlignment::Stretch : VerticalAlignment::Center);
+    content.HorizontalAlignment(horizontal ? HorizontalAlignment::Center : HorizontalAlignment::Stretch);
     // Room around the icon, like the other tray icons have.
     content.Margin(t.panel.Orientation() == Controls::Orientation::Horizontal ? Thickness{4, 0, 4, 0}
                                                                               : Thickness{0, 4, 0, 4});
@@ -1039,6 +1042,7 @@ void RemoveAll() {
     for (auto& t : g_trays) RemoveTray(*t);
     g_trays.clear();
 }
+
 
 
 
