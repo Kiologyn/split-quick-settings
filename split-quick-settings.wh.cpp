@@ -1336,14 +1336,56 @@ void WINAPI NetworkPerformSpeedTestClicked_Hook(void* self, void* sender, void* 
     Launch({url});
 }
 
-HMODULE SystemTrayModule() {
-    if (HMODULE m = GetModuleHandle(L"SystemTray.dll")) return m;
-    // Before SystemTray.dll (Taskbar.View.dll 2604), the same types lived in Taskbar.View.dll.
-    if (HMODULE m = GetModuleHandle(L"Taskbar.View.dll")) return m;
-    return GetModuleHandle(L"ExplorerExtensions.dll");
-}
+// The modules the system tray's types may live in, newest first. Before SystemTray.dll (Taskbar.View.dll
+// 2604), they lived in Taskbar.View.dll.
+const PCWSTR kSystemTrayModules[] = {L"SystemTray.dll", L"Taskbar.View.dll", L"ExplorerExtensions.dll"};
 
 std::atomic<bool> g_systemTrayHooked;
+std::atomic<bool> g_systemTrayRecheck;
+std::mutex g_systemTrayLock;
+std::vector<HMODULE> g_systemTrayTried;
+
+bool HookSystemTray(HMODULE module);
+
+// Hooks the first loaded module that has the system tray's types. Each module is tried once, and the
+// search goes on until one has them: when Explorer starts, Taskbar.View.dll loads before SystemTray.dll
+// and, on current builds, doesn't have them.
+bool TryHookSystemTray(bool apply) {
+    // Looking up symbols can load libraries, which comes back here through the LoadLibraryExW hook.
+    thread_local bool busy = false;
+    if (busy || g_systemTrayHooked) return g_systemTrayHooked;
+    struct Reset {
+        ~Reset() { busy = false; }
+    } reset;
+    busy = true;
+
+    // Never waits: the LoadLibraryExW hook can run under the loader lock, which the thread doing the
+    // search may need. A thread that finds the search busy leaves a recheck for the searching thread.
+    g_systemTrayRecheck = true;
+    while (g_systemTrayRecheck && !g_systemTrayHooked) {
+        std::unique_lock lock(g_systemTrayLock, std::try_to_lock);
+        if (!lock) return false;
+        while (g_systemTrayRecheck.exchange(false)) {
+            for (PCWSTR name : kSystemTrayModules) {
+                HMODULE module = GetModuleHandle(name);
+                if (!module || std::find(g_systemTrayTried.begin(), g_systemTrayTried.end(), module) !=
+                                   g_systemTrayTried.end()) {
+                    continue;
+                }
+                g_systemTrayTried.push_back(module);
+                g_native = {};
+                if (HookSystemTray(module)) {
+                    Wh_Log(L"System tray types found in %s", name);
+                    g_systemTrayHooked = true;
+                    if (apply) Wh_ApplyHookOperations();
+                    return true;
+                }
+                Wh_Log(L"No system tray types in %s", name);
+            }
+        }
+    }
+    return g_systemTrayHooked;
+}
 
 bool HookSystemTray(HMODULE module) {
 #define SYM_PRODUCE(cls, itf, method) \
@@ -1388,11 +1430,7 @@ bool HookSystemTray(HMODULE module) {
     };
 #undef SYM_PRODUCE
 #undef SYM_GUID
-    if (!WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks))) {
-        Wh_Log(L"System tray symbols not found");
-        return false;
-    }
-    return true;
+    return WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks));
 }
 
 bool HookTaskbar() {
@@ -1415,9 +1453,12 @@ using LoadLibraryExW_t = decltype(&LoadLibraryExW);
 LoadLibraryExW_t LoadLibraryExW_Original;
 HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR name, HANDLE file, DWORD flags) {
     HMODULE module = LoadLibraryExW_Original(name, file, flags);
-    if (module && !g_systemTrayHooked && module == SystemTrayModule() && !g_systemTrayHooked.exchange(true)) {
-        Wh_Log(L"Loaded %s", name);
-        if (HookSystemTray(module)) Wh_ApplyHookOperations();
+    // Only for the load of a module the types may live in: other libraries are also loaded from DllMain,
+    // under the loader lock, where looking up symbols can deadlock.
+    if (module && !g_systemTrayHooked && !g_unloading &&
+        std::any_of(std::begin(kSystemTrayModules), std::end(kSystemTrayModules),
+                    [module](PCWSTR m) { return GetModuleHandle(m) == module; })) {
+        TryHookSystemTray(true);
     }
     return module;
 }
@@ -1431,10 +1472,7 @@ BOOL Wh_ModInit() {
         Wh_Log(L"taskbar.dll symbols not found");
         return FALSE;
     }
-    if (HMODULE module = SystemTrayModule()) {
-        g_systemTrayHooked = true;
-        if (!HookSystemTray(module)) return FALSE;
-    } else {
+    if (!TryHookSystemTray(false)) {
         Wh_Log(L"System tray module not loaded yet");
         auto loadLibrary = (LoadLibraryExW_t)GetProcAddress(GetModuleHandle(L"kernelbase.dll"), "LoadLibraryExW");
         WindhawkUtils::SetFunctionHook(loadLibrary, LoadLibraryExW_Hook, &LoadLibraryExW_Original);
@@ -1443,11 +1481,7 @@ BOOL Wh_ModInit() {
 }
 
 void Wh_ModAfterInit() {
-    if (!g_systemTrayHooked) {
-        if (HMODULE module = SystemTrayModule(); module && !g_systemTrayHooked.exchange(true)) {
-            if (HookSystemTray(module)) Wh_ApplyHookOperations();
-        }
-    }
+    if (!g_systemTrayHooked) TryHookSystemTray(true);
     if (HasButton(Kind::Bluetooth)) WatchBluetooth();
     RunOnTaskbarThread(Start);
 }
