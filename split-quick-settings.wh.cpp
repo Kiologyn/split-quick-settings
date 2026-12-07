@@ -25,7 +25,9 @@ charging). Bluetooth, Quick Settings, Project and Cast buttons can be added.
 
 - **Click** opens the matching panel: network list, Quick Settings, Bluetooth
   devices, Project, Cast. What network and sound open can be changed.
-- **Right click** shows the icon's system menu.
+- **Right click** shows the icon's system menu. The sound menu also opens the
+  classic Sound window; "Perform speed test" opens speedtest.net (can be
+  changed).
 - **Mouse wheel** over the sound button changes the volume, **middle click**
   mutes it. Middle click on Bluetooth turns it on or off. Each can be turned
   off.
@@ -60,6 +62,11 @@ is disabled.
 - iconSize: 115
   $name: Icon size, %
   $description: 100 is the size of the original icons
+- buttonWidth: 0
+  $name: Button width
+  $description: >-
+    The same for all buttons, in pixels at 100% display scale. 0: automatic,
+    the icon's width plus the usual room around it.
 - taskbars: all
   $name: Taskbars
   $options:
@@ -71,6 +78,11 @@ is disabled.
     $options:
     - networks: Network list
     - quickSettings: Quick Settings
+  - speedTest: https://www.speedtest.net/run
+    $name: Speed test opens
+    $description: >-
+      The page that "Perform speed test" in the network menu opens. Leave empty
+      for the one Windows opens.
   $name: Network
 - sound:
   - click: quickSettings
@@ -162,8 +174,10 @@ const KindInfo& Info(Kind k) { return kKinds[(int)k]; }
 struct Settings {
     std::vector<Kind> buttons;
     double iconScale = 1.15;
+    int buttonWidth = 0;
     bool primaryOnly = false;
     bool networkOpensQuickSettings = false;
+    std::wstring speedTestUrl;
     bool soundOpensOutput = false;
     bool wheelVolume = true;
     int wheelStep = 2;
@@ -195,8 +209,12 @@ void LoadSettings() {
     }
     int size = Wh_GetIntSetting(L"iconSize");
     s.iconScale = std::clamp(size, 50, 300) / 100.0;
+    s.buttonWidth = std::clamp(Wh_GetIntSetting(L"buttonWidth"), 0, 200);
     s.primaryOnly = StringSetting(L"taskbars") == L"primary";
     s.networkOpensQuickSettings = StringSetting(L"network.click") == L"quickSettings";
+    s.speedTestUrl = StringSetting(L"network.speedTest");
+    s.speedTestUrl.erase(0, s.speedTestUrl.find_first_not_of(L' '));
+    s.speedTestUrl.erase(s.speedTestUrl.find_last_not_of(L' ') + 1);
     s.soundOpensOutput = StringSetting(L"sound.click") == L"output";
     s.wheelVolume = Wh_GetIntSetting(L"sound.wheelVolume") != 0;
     s.wheelStep = std::clamp(Wh_GetIntSetting(L"sound.wheelStep"), 1, 50);
@@ -523,6 +541,25 @@ void Launch(std::vector<std::wstring> uris) {
     });
 }
 
+void RunProgram(std::wstring file, std::wstring params) {
+    RunWorker([file = std::move(file), params = std::move(params)] {
+        SHELLEXECUTEINFOW info{sizeof(info)};
+        info.fMask = SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = L"open";
+        info.lpFile = file.c_str();
+        info.lpParameters = params.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&info)) {
+            Wh_Log(L"Ran %s %s", file.c_str(), params.c_str());
+        } else {
+            Wh_Log(L"Can't run %s %s: %u", file.c_str(), params.c_str(), GetLastError());
+        }
+    });
+}
+
+// The classic Sound window (playback and recording devices).
+void OpenSoundControlPanel() { RunProgram(L"control.exe", L"mmsys.cpl"); }
+
 void OpenQuickSettings() { Launch({L"ms-controlcenter:", L"ms-actioncenter:controlcenter/"}); }
 
 void Click(Kind kind) {
@@ -768,6 +805,7 @@ void ShowMenu(Button const& b, FrameworkElement const& target, std::optional<wf:
                 break;
         }
     }
+    if (b.kind == Kind::Sound) add(L"Sound control panel", OpenSoundControlPanel);
     if (!menu.Items().Size()) return;
 
     menu.Closed([native, borrowed](wf::IInspectable const& sender, auto const&) {
@@ -889,6 +927,13 @@ void BuildButton(Tray& t, Kind kind, wf::IInspectable const& item) {
     auto original = t.ccb.as<Controls::Control>();
     if (auto style = original.Style()) control.Style(style);
     control.Padding(original.Padding());
+    bool horizontal = t.panel.Orientation() == Controls::Orientation::Horizontal;
+    bool fixedWidth = g_settings.buttonWidth > 0;
+    if (fixedWidth) {
+        // The whole width is the button's: the icon is centred in it.
+        auto p = original.Padding();
+        control.Padding(horizontal ? Thickness{0, p.Top, 0, p.Bottom} : Thickness{p.Left, 0, p.Right, 0});
+    }
     control.IsTabStop(true);
     control.UseSystemFocusVisuals(true);
     b.root.MinWidth(0);
@@ -903,12 +948,10 @@ void BuildButton(Tray& t, Kind kind, wf::IInspectable const& item) {
     content.Orientation(t.panel.Orientation());
     // Stretched across the taskbar's thickness, as the system icons are in the original button:
     // their glyph is centred in that full height.
-    bool horizontal = t.panel.Orientation() == Controls::Orientation::Horizontal;
     content.VerticalAlignment(horizontal ? VerticalAlignment::Stretch : VerticalAlignment::Center);
     content.HorizontalAlignment(horizontal ? HorizontalAlignment::Center : HorizontalAlignment::Stretch);
     // Room around the icon, like the other tray icons have.
-    content.Margin(t.panel.Orientation() == Controls::Orientation::Horizontal ? Thickness{4, 0, 4, 0}
-                                                                              : Thickness{0, 4, 0, 4});
+    if (!fixedWidth) content.Margin(horizontal ? Thickness{4, 0, 4, 0} : Thickness{0, 4, 0, 4});
     content.Children().Append(b.icon);
     if (kind == Kind::Sound && g_settings.showPercent) {
         b.percent = Controls::TextBlock();
@@ -920,6 +963,15 @@ void BuildButton(Tray& t, Kind kind, wf::IInspectable const& item) {
         content.Children().Append(b.percent);
     }
     b.root.as<Controls::ItemsControl>().Items().Append(content);
+    if (fixedWidth) {
+        // With the volume percent the button only grows, so the percent is never cut off.
+        double w = g_settings.buttonWidth;
+        if (horizontal) {
+            b.percent ? b.root.MinWidth(w) : b.root.Width(w);
+        } else {
+            b.percent ? b.root.MinHeight(w) : b.root.Height(w);
+        }
+    }
 
     b.tip = Controls::ToolTip();
     Controls::ToolTipService::SetToolTip(b.root, b.tip);
@@ -1275,6 +1327,15 @@ void* WINAPI IconView_ctor_Hook(void* self) {
     return result;
 }
 
+// "Perform speed test" in the network menu (the original button's and ours).
+using NetworkPerformSpeedTestClicked_t = void(WINAPI*)(void*, void*, void*);
+NetworkPerformSpeedTestClicked_t NetworkPerformSpeedTestClicked_Original;
+void WINAPI NetworkPerformSpeedTestClicked_Hook(void* self, void* sender, void* args) {
+    std::wstring url = g_unloading ? L"" : g_settings.speedTestUrl;
+    if (url.empty()) return NetworkPerformSpeedTestClicked_Original(self, sender, args);
+    Launch({url});
+}
+
 HMODULE SystemTrayModule() {
     if (HMODULE m = GetModuleHandle(L"SystemTray.dll")) return m;
     // Before SystemTray.dll (Taskbar.View.dll 2604), the same types lived in Taskbar.View.dll.
@@ -1320,6 +1381,10 @@ bool HookSystemTray(HMODULE module) {
          &g_native.textContentVM_get_ContextMenu, nullptr, true},
         {{L"public: __cdecl winrt::SystemTray::implementation::IconView::IconView(void)"},
          &IconView_ctor_Original, IconView_ctor_Hook, true},
+        {{L"private: void __cdecl winrt::SystemTray::implementation::NetworkSystemTrayIconDataModel::"
+          L"NetworkPerformSpeedTestClicked(struct winrt::Windows::Foundation::IInspectable const &,"
+          L"struct winrt::Windows::UI::Xaml::RoutedEventArgs const &)"},
+         &NetworkPerformSpeedTestClicked_Original, NetworkPerformSpeedTestClicked_Hook, true},
     };
 #undef SYM_PRODUCE
 #undef SYM_GUID
