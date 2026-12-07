@@ -315,6 +315,16 @@ struct Native {
     void* contentVM_get_ToolTipText = nullptr;
     void* contentVM_get_AutomationPropertyName = nullptr;
     void* textContentVM_get_ContextMenu = nullptr;
+    // A click on a system icon: its data model's OnIconClicked opens Quick Settings on the main page.
+    GUID* IIconDataModel = nullptr;
+    void* networkModel_OnIconClicked = nullptr;
+    void* volumeModel_OnIconClicked = nullptr;
+    void* powerModel_OnIconClicked = nullptr;
+    using MakeIconClickedEventArgs_t = void**(WINAPI*)(void** result, const GUID* id, const wf::Point* point,
+                                                      const wf::Rect* rect, bool* secondaryAction,
+                                                      bool* secondClickOfDoubleClick, bool* third,
+                                                      const int* inputDeviceKind);
+    MakeIconClickedEventArgs_t makeIconClickedEventArgs = nullptr;
 } g_native;
 
 void* CTaskBand_vftable;
@@ -560,18 +570,51 @@ void RunProgram(std::wstring file, std::wstring params) {
 // The classic Sound window (playback and recording devices).
 void OpenSoundControlPanel() { RunProgram(L"control.exe", L"mmsys.cpl"); }
 
-void OpenQuickSettings() { Launch({L"ms-controlcenter:", L"ms-actioncenter:controlcenter/"}); }
+// WindowsUdk InputDeviceKind, as the system icons pass it.
+enum InputDevice { kTouch = 1, kMouse = 2, kKeyboard = 3, kPen = 4 };
 
-void Click(Kind kind) {
+// Clicks a system icon the way its own view does: its data model opens Quick Settings on the main
+// page, with the icon's tile focused. The ms-controlcenter: link instead reopens the last page shown
+// (the Bluetooth or volume page after those were open).
+bool ClickSystemIcon(wf::IInspectable const& item, int device) {
+    if (!item || !g_native.IIconDataModel || !g_native.makeIconClickedEventArgs) return false;
+    auto config = AbiGetObject(item, g_native.IIconViewModel, g_native.viewModel_get_Configuration);
+    auto model = AbiGetObject(config, g_native.IIconConfiguration, g_native.configuration_get_DataModel);
+    if (!model) return false;
+    GUID id{};
+    wf::Point point{};
+    wf::Rect rect{};
+    bool secondary = false, doubleClick = false, third = false;
+    void* args = nullptr;
+    g_native.makeIconClickedEventArgs(&args, &id, &point, &rect, &secondary, &doubleClick, &third, &device);
+    if (!args) return false;
+    HRESULT hr = E_NOTIMPL;
+    for (void* fn : {g_native.networkModel_OnIconClicked, g_native.volumeModel_OnIconClicked,
+                     g_native.powerModel_OnIconClicked}) {
+        if (!fn) continue;
+        hr = AbiCall(model, g_native.IIconDataModel, fn, args);
+        if (hr != E_NOTIMPL) break;
+    }
+    ((IUnknown*)args)->Release();
+    Wh_Log(L"%s clicked: %08X", winrt::get_class_name(model).c_str(), hr);
+    return SUCCEEDED(hr);
+}
+
+// `item` is the system icon of the button, or any system icon of its taskbar for our own buttons.
+void OpenQuickSettings(wf::IInspectable const& item, int device) {
+    if (!ClickSystemIcon(item, device)) Launch({L"ms-controlcenter:", L"ms-actioncenter:controlcenter/"});
+}
+
+void Click(Kind kind, wf::IInspectable const& item, int device) {
     switch (kind) {
         case Kind::Network:
-            if (g_settings.networkOpensQuickSettings) OpenQuickSettings();
+            if (g_settings.networkOpensQuickSettings) OpenQuickSettings(item, device);
             else Launch({L"ms-availablenetworks:"});
             break;
         case Kind::Sound:
             if (g_settings.soundOpensOutput)
                 Launch({L"ms-actioncenter:controlcenter/volume", L"ms-controlcenter:volume"});
-            else OpenQuickSettings();
+            else OpenQuickSettings(item, device);
             break;
         case Kind::Bluetooth:
             Launch({L"ms-controlcenter:bluetooth", L"ms-actioncenter:controlcenter/bluetooth"});
@@ -584,7 +627,7 @@ void Click(Kind kind) {
             break;
         case Kind::Battery:
         case Kind::QuickSettings:
-            OpenQuickSettings();
+            OpenQuickSettings(item, device);
             break;
     }
 }
@@ -836,9 +879,33 @@ Button* FindButton(wf::IInspectable const& root) {
     return nullptr;
 }
 
+void ClickButton(Button const& b, int device) {
+    wf::IInspectable item = b.item;
+    // Our own Quick Settings button opens it through a system icon of the same taskbar.
+    for (auto& t : g_trays) {
+        if (item) break;
+        for (auto& other : t->buttons) {
+            if (&other == &b) {
+                for (auto const& i : t->items) {
+                    if (KindOfItem(i)) {
+                        item = i;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Click(b.kind, item, device);
+}
+
 void AttachInput(FrameworkElement const& root) {
     root.Tapped([](wf::IInspectable const& sender, Input::TappedRoutedEventArgs const& e) {
-        if (auto* b = FindButton(sender)) Click(b->kind);
+        if (auto* b = FindButton(sender)) {
+            using winrt::Windows::Devices::Input::PointerDeviceType;
+            auto type = e.PointerDeviceType();
+            ClickButton(*b, type == PointerDeviceType::Touch ? kTouch : type == PointerDeviceType::Pen ? kPen : kMouse);
+        }
         e.Handled(true);
     });
     root.RightTapped([](wf::IInspectable const& sender, Input::RightTappedRoutedEventArgs const& e) {
@@ -881,7 +948,7 @@ void AttachInput(FrameworkElement const& root) {
         using winrt::Windows::System::VirtualKey;
         auto key = e.Key();
         if (key == VirtualKey::Enter || key == VirtualKey::Space) {
-            Click(b->kind);
+            ClickButton(*b, kKeyboard);
             e.Handled(true);
         } else if (key == VirtualKey::Application || (key == VirtualKey::F10 && (GetKeyState(VK_SHIFT) & 0x8000))) {
             ShowMenu(*b, sender.as<FrameworkElement>(), std::nullopt);
@@ -1375,7 +1442,12 @@ bool TryHookSystemTray(bool apply) {
                 g_systemTrayTried.push_back(module);
                 g_native = {};
                 if (HookSystemTray(module)) {
-                    Wh_Log(L"System tray types found in %s", name);
+                    Wh_Log(L"System tray types found in %s; icon click: %s", name,
+                           g_native.IIconDataModel && g_native.makeIconClickedEventArgs &&
+                                   (g_native.networkModel_OnIconClicked || g_native.volumeModel_OnIconClicked ||
+                                    g_native.powerModel_OnIconClicked)
+                               ? L"native"
+                               : L"link only");
                     g_systemTrayHooked = true;
                     if (apply) Wh_ApplyHookOperations();
                     return true;
@@ -1399,6 +1471,21 @@ bool HookSystemTray(HMODULE module) {
         {{SYM_GUID(L"ITextIconContentViewModel")}, (void**)&g_native.ITextIconContentViewModel, nullptr, true},
         {{SYM_GUID(L"ITextIconContent")}, (void**)&g_native.ITextIconContent, nullptr, true},
         {{SYM_GUID(L"IBatteryIconContent")}, (void**)&g_native.IBatteryIconContent, nullptr, true},
+        {{SYM_GUID(L"IIconDataModel")}, (void**)&g_native.IIconDataModel, nullptr, true},
+        {{SYM_PRODUCE(L"NetworkSystemTrayIconDataModel", L"IIconDataModel", L"OnIconClicked(void *)")},
+         &g_native.networkModel_OnIconClicked, nullptr, true},
+        {{SYM_PRODUCE(L"VolumeSystemTrayIconDataModel", L"IIconDataModel", L"OnIconClicked(void *)")},
+         &g_native.volumeModel_OnIconClicked, nullptr, true},
+        {{SYM_PRODUCE(L"PowerSystemTrayIconDataModel", L"IIconDataModel", L"OnIconClicked(void *)")},
+         &g_native.powerModel_OnIconClicked, nullptr, true},
+        {{L"auto __cdecl winrt::make<struct winrt::SystemTray::implementation::IconClickedEventArgs,"
+          L"struct winrt::guid const &,struct winrt::Windows::Foundation::Point const &,"
+          L"struct winrt::Windows::Foundation::Rect const &,bool &,bool &,bool &,"
+          L"enum winrt::WindowsUdk::UI::Shell::InputDeviceKind const &>("
+          L"struct winrt::guid const &,struct winrt::Windows::Foundation::Point const &,"
+          L"struct winrt::Windows::Foundation::Rect const &,bool &,bool &,bool &,"
+          L"enum winrt::WindowsUdk::UI::Shell::InputDeviceKind const &)"},
+         (void**)&g_native.makeIconClickedEventArgs, nullptr, true},
         {{SYM_PRODUCE(L"IconViewModel", L"IIconViewModel", L"get_Configuration(void * *)")},
          &g_native.viewModel_get_Configuration},
         {{SYM_PRODUCE(L"IconViewModel", L"IIconViewModel", L"get_ContentVM(void * *)")},
