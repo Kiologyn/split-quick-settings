@@ -62,6 +62,18 @@ is disabled.
 - iconSize: 115
   $name: Icon size, %
   $description: 100 is the size of the original icons
+- iconSizes:
+  - network: 0
+  - sound: 0
+  - battery: 100
+  - bluetooth: 0
+  - quickSettings: 0
+  - project: 0
+  - cast: 0
+  $name: Icon size of each button, %
+  $description: >-
+    Overrides Icon size for one button; 0 uses Icon size. The battery icon is
+    wider than the others, so it looks bigger at the same size.
 - buttonWidth: 0
   $name: Button width
   $description: >-
@@ -174,6 +186,7 @@ const KindInfo& Info(Kind k) { return kKinds[(int)k]; }
 struct Settings {
     std::vector<Kind> buttons;
     double iconScale = 1.15;
+    double kindScale[std::size(kKinds)] = {};  // 0: iconScale
     int buttonWidth = 0;
     bool primaryOnly = false;
     bool networkOpensQuickSettings = false;
@@ -209,6 +222,10 @@ void LoadSettings() {
     }
     int size = Wh_GetIntSetting(L"iconSize");
     s.iconScale = std::clamp(size, 50, 300) / 100.0;
+    for (size_t k = 0; k < std::size(kKinds); k++) {
+        int v = Wh_GetIntSetting((std::wstring(L"iconSizes.") + kKinds[k].id).c_str());
+        s.kindScale[k] = v > 0 ? std::clamp(v, 50, 300) / 100.0 : 0;
+    }
     s.buttonWidth = std::clamp(Wh_GetIntSetting(L"buttonWidth"), 0, 200);
     s.primaryOnly = StringSetting(L"taskbars") == L"primary";
     s.networkOpensQuickSettings = StringSetting(L"network.click") == L"quickSettings";
@@ -303,7 +320,6 @@ struct Native {
     GUID* IIconContentViewModel = nullptr;
     GUID* ITextIconContentViewModel = nullptr;
     GUID* ITextIconContent = nullptr;
-    GUID* IBatteryIconContent = nullptr;
     void* viewModel_get_Configuration = nullptr;
     void* viewModel_get_ContentVM = nullptr;
     void* viewModel_get_GlyphFontSize = nullptr;
@@ -311,10 +327,19 @@ struct Native {
     void* textContent_put_ViewModel = nullptr;
     void* batteryContent_put_ViewModel = nullptr;
     void* textContent_put_GlyphFontSize = nullptr;
-    void* batteryContent_put_GlyphFontSize = nullptr;
     void* contentVM_get_ToolTipText = nullptr;
     void* contentVM_get_AutomationPropertyName = nullptr;
     void* textContentVM_get_ContextMenu = nullptr;
+    // A click on a system icon: its data model's OnIconClicked opens Quick Settings on the main page.
+    GUID* IIconDataModel = nullptr;
+    void* networkModel_OnIconClicked = nullptr;
+    void* volumeModel_OnIconClicked = nullptr;
+    void* powerModel_OnIconClicked = nullptr;
+    using MakeIconClickedEventArgs_t = void**(WINAPI*)(void** result, const GUID* id, const wf::Point* point,
+                                                      const wf::Rect* rect, bool* secondaryAction,
+                                                      bool* secondClickOfDoubleClick, bool* third,
+                                                      const int* inputDeviceKind);
+    MakeIconClickedEventArgs_t makeIconClickedEventArgs = nullptr;
 } g_native;
 
 void* CTaskBand_vftable;
@@ -560,18 +585,51 @@ void RunProgram(std::wstring file, std::wstring params) {
 // The classic Sound window (playback and recording devices).
 void OpenSoundControlPanel() { RunProgram(L"control.exe", L"mmsys.cpl"); }
 
-void OpenQuickSettings() { Launch({L"ms-controlcenter:", L"ms-actioncenter:controlcenter/"}); }
+// WindowsUdk InputDeviceKind, as the system icons pass it.
+enum InputDevice { kTouch = 1, kMouse = 2, kKeyboard = 3, kPen = 4 };
 
-void Click(Kind kind) {
+// Clicks a system icon the way its own view does: its data model opens Quick Settings on the main
+// page, with the icon's tile focused. The ms-controlcenter: link instead reopens the last page shown
+// (the Bluetooth or volume page after those were open).
+bool ClickSystemIcon(wf::IInspectable const& item, int device) {
+    if (!item || !g_native.IIconDataModel || !g_native.makeIconClickedEventArgs) return false;
+    auto config = AbiGetObject(item, g_native.IIconViewModel, g_native.viewModel_get_Configuration);
+    auto model = AbiGetObject(config, g_native.IIconConfiguration, g_native.configuration_get_DataModel);
+    if (!model) return false;
+    GUID id{};
+    wf::Point point{};
+    wf::Rect rect{};
+    bool secondary = false, doubleClick = false, third = false;
+    void* args = nullptr;
+    g_native.makeIconClickedEventArgs(&args, &id, &point, &rect, &secondary, &doubleClick, &third, &device);
+    if (!args) return false;
+    HRESULT hr = E_NOTIMPL;
+    for (void* fn : {g_native.networkModel_OnIconClicked, g_native.volumeModel_OnIconClicked,
+                     g_native.powerModel_OnIconClicked}) {
+        if (!fn) continue;
+        hr = AbiCall(model, g_native.IIconDataModel, fn, args);
+        if (hr != E_NOTIMPL) break;
+    }
+    ((IUnknown*)args)->Release();
+    Wh_Log(L"%s clicked: %08X", winrt::get_class_name(model).c_str(), hr);
+    return SUCCEEDED(hr);
+}
+
+// `item` is the system icon of the button, or any system icon of its taskbar for our own buttons.
+void OpenQuickSettings(wf::IInspectable const& item, int device) {
+    if (!ClickSystemIcon(item, device)) Launch({L"ms-controlcenter:", L"ms-actioncenter:controlcenter/"});
+}
+
+void Click(Kind kind, wf::IInspectable const& item, int device) {
     switch (kind) {
         case Kind::Network:
-            if (g_settings.networkOpensQuickSettings) OpenQuickSettings();
+            if (g_settings.networkOpensQuickSettings) OpenQuickSettings(item, device);
             else Launch({L"ms-availablenetworks:"});
             break;
         case Kind::Sound:
             if (g_settings.soundOpensOutput)
                 Launch({L"ms-actioncenter:controlcenter/volume", L"ms-controlcenter:volume"});
-            else OpenQuickSettings();
+            else OpenQuickSettings(item, device);
             break;
         case Kind::Bluetooth:
             Launch({L"ms-controlcenter:bluetooth", L"ms-actioncenter:controlcenter/bluetooth"});
@@ -584,7 +642,7 @@ void Click(Kind kind) {
             break;
         case Kind::Battery:
         case Kind::QuickSettings:
-            OpenQuickSettings();
+            OpenQuickSettings(item, device);
             break;
     }
 }
@@ -677,13 +735,47 @@ double BaseGlyphSize(Tray const& t) {
     return 16;
 }
 
+double IconScale(Kind k) {
+    double v = g_settings.kindScale[(int)k];
+    return v > 0 ? v : g_settings.iconScale;
+}
+
+// The battery content view ignores its GlyphFontSize: its glyph text blocks (in a Grid; the
+// percent text sits in the StackPanel) keep their own size. Scale them from that size, kept in
+// their Tag, and again whenever the system sets it back.
+void ScaleBatteryGlyphs(DependencyObject const& o) {
+    int n = Media::VisualTreeHelper::GetChildrenCount(o);
+    for (int i = 0; i < n; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(o, i);
+        auto text = child.try_as<Controls::TextBlock>();
+        if (!text || !o.try_as<Controls::Grid>()) {
+            ScaleBatteryGlyphs(child);
+            continue;
+        }
+        if (!text.Tag()) {
+            text.Tag(winrt::box_value(text.FontSize()));
+            text.RegisterPropertyChangedCallback(Controls::TextBlock::FontSizeProperty(), [](auto&& sender, auto&&) {
+                auto text = sender.template as<Controls::TextBlock>();
+                double want = winrt::unbox_value_or<double>(text.Tag(), 0) * IconScale(Kind::Battery);
+                double now = text.FontSize();
+                // The size is stored as a float, so ours comes back slightly off.
+                if (g_unloading || std::abs(now - want) < 0.01 || now <= 0) return;
+                text.Tag(winrt::box_value(now));  // the system's new size
+                text.FontSize(now * IconScale(Kind::Battery));
+            });
+        }
+        double base = winrt::unbox_value_or<double>(text.Tag(), 16);
+        text.FontSize(base * IconScale(Kind::Battery));
+        Wh_Log(L"Battery glyph %.1f -> %.1f", base, text.FontSize());
+    }
+}
+
 void ApplySize(Tray& t, Button& b) {
-    double size = t.glyphSize * g_settings.iconScale;
-    if (b.contentVM) {
-        bool battery = b.kind == Kind::Battery;
-        AbiCall(b.icon, battery ? g_native.IBatteryIconContent : g_native.ITextIconContent,
-                battery ? g_native.batteryContent_put_GlyphFontSize : g_native.textContent_put_GlyphFontSize,
-                size);
+    double size = t.glyphSize * IconScale(b.kind);
+    if (b.kind == Kind::Battery) {
+        ScaleBatteryGlyphs(b.icon);
+    } else if (b.contentVM) {
+        AbiCall(b.icon, g_native.ITextIconContent, g_native.textContent_put_GlyphFontSize, size);
     } else if (auto box = b.icon.try_as<Controls::Grid>()) {
         auto text = box.Children().GetAt(0).as<Controls::TextBlock>();
         text.FontSize(size);
@@ -699,21 +791,23 @@ void ApplySize(Tray& t, Button& b) {
 // Our glyphs sit in a box of the same size as the system icons' content view, so they are placed
 // (and rounded to pixels) exactly like the system icons next to them.
 void MatchOwnIcons(Tray& t) {
-    double width = 0, height = 0;
+    double width = 0, height = 0, scale = 0;
     for (auto& b : t.buttons) {
         if (b.contentVM && b.kind != Kind::Battery && b.icon.ActualWidth() > 0) {
             width = b.icon.ActualWidth();
             height = b.icon.ActualHeight();
+            scale = IconScale(b.kind);
             break;
         }
     }
     for (auto& b : t.buttons) {
         if (b.contentVM) continue;
-        if (width > 0) {
+        // A glyph bigger than the system icon would be clipped by its box.
+        if (width > 0 && IconScale(b.kind) <= scale) {
             b.icon.Width(width);
             b.icon.Height(height);
         } else {
-            b.icon.Width(std::round(t.glyphSize * g_settings.iconScale) + 8);
+            b.icon.Width(std::round(t.glyphSize * IconScale(b.kind)) + 8);
             b.icon.ClearValue(FrameworkElement::HeightProperty());
         }
     }
@@ -836,9 +930,33 @@ Button* FindButton(wf::IInspectable const& root) {
     return nullptr;
 }
 
+void ClickButton(Button const& b, int device) {
+    wf::IInspectable item = b.item;
+    // Our own Quick Settings button opens it through a system icon of the same taskbar.
+    for (auto& t : g_trays) {
+        if (item) break;
+        for (auto& other : t->buttons) {
+            if (&other == &b) {
+                for (auto const& i : t->items) {
+                    if (KindOfItem(i)) {
+                        item = i;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Click(b.kind, item, device);
+}
+
 void AttachInput(FrameworkElement const& root) {
     root.Tapped([](wf::IInspectable const& sender, Input::TappedRoutedEventArgs const& e) {
-        if (auto* b = FindButton(sender)) Click(b->kind);
+        if (auto* b = FindButton(sender)) {
+            using winrt::Windows::Devices::Input::PointerDeviceType;
+            auto type = e.PointerDeviceType();
+            ClickButton(*b, type == PointerDeviceType::Touch ? kTouch : type == PointerDeviceType::Pen ? kPen : kMouse);
+        }
         e.Handled(true);
     });
     root.RightTapped([](wf::IInspectable const& sender, Input::RightTappedRoutedEventArgs const& e) {
@@ -881,7 +999,7 @@ void AttachInput(FrameworkElement const& root) {
         using winrt::Windows::System::VirtualKey;
         auto key = e.Key();
         if (key == VirtualKey::Enter || key == VirtualKey::Space) {
-            Click(b->kind);
+            ClickButton(*b, kKeyboard);
             e.Handled(true);
         } else if (key == VirtualKey::Application || (key == VirtualKey::F10 && (GetKeyState(VK_SHIFT) & 0x8000))) {
             ShowMenu(*b, sender.as<FrameworkElement>(), std::nullopt);
@@ -900,6 +1018,7 @@ FrameworkElement CreateIcon(Button& b) {
         winrt::check_hresult(hr);
         // Input goes to our button only: the system icon's own click and menu handling stays out.
         view.IsHitTestVisible(false);
+        if (battery) view.Loaded([](auto&& sender, auto&&) { ScaleBatteryGlyphs(sender.template as<DependencyObject>()); });
         if (auto control = view.try_as<Controls::Control>()) control.IsTabStop(false);
         return view;
     }
@@ -1336,14 +1455,61 @@ void WINAPI NetworkPerformSpeedTestClicked_Hook(void* self, void* sender, void* 
     Launch({url});
 }
 
-HMODULE SystemTrayModule() {
-    if (HMODULE m = GetModuleHandle(L"SystemTray.dll")) return m;
-    // Before SystemTray.dll (Taskbar.View.dll 2604), the same types lived in Taskbar.View.dll.
-    if (HMODULE m = GetModuleHandle(L"Taskbar.View.dll")) return m;
-    return GetModuleHandle(L"ExplorerExtensions.dll");
-}
+// The modules the system tray's types may live in, newest first. Before SystemTray.dll (Taskbar.View.dll
+// 2604), they lived in Taskbar.View.dll.
+const PCWSTR kSystemTrayModules[] = {L"SystemTray.dll", L"Taskbar.View.dll", L"ExplorerExtensions.dll"};
 
 std::atomic<bool> g_systemTrayHooked;
+std::atomic<bool> g_systemTrayRecheck;
+std::mutex g_systemTrayLock;
+std::vector<HMODULE> g_systemTrayTried;
+
+bool HookSystemTray(HMODULE module);
+
+// Hooks the first loaded module that has the system tray's types. Each module is tried once, and the
+// search goes on until one has them: when Explorer starts, Taskbar.View.dll loads before SystemTray.dll
+// and, on current builds, doesn't have them.
+bool TryHookSystemTray(bool apply) {
+    // Looking up symbols can load libraries, which comes back here through the LoadLibraryExW hook.
+    thread_local bool busy = false;
+    if (busy || g_systemTrayHooked) return g_systemTrayHooked;
+    struct Reset {
+        ~Reset() { busy = false; }
+    } reset;
+    busy = true;
+
+    // Never waits: the LoadLibraryExW hook can run under the loader lock, which the thread doing the
+    // search may need. A thread that finds the search busy leaves a recheck for the searching thread.
+    g_systemTrayRecheck = true;
+    while (g_systemTrayRecheck && !g_systemTrayHooked) {
+        std::unique_lock lock(g_systemTrayLock, std::try_to_lock);
+        if (!lock) return false;
+        while (g_systemTrayRecheck.exchange(false)) {
+            for (PCWSTR name : kSystemTrayModules) {
+                HMODULE module = GetModuleHandle(name);
+                if (!module || std::find(g_systemTrayTried.begin(), g_systemTrayTried.end(), module) !=
+                                   g_systemTrayTried.end()) {
+                    continue;
+                }
+                g_systemTrayTried.push_back(module);
+                g_native = {};
+                if (HookSystemTray(module)) {
+                    Wh_Log(L"System tray types found in %s; icon click: %s", name,
+                           g_native.IIconDataModel && g_native.makeIconClickedEventArgs &&
+                                   (g_native.networkModel_OnIconClicked || g_native.volumeModel_OnIconClicked ||
+                                    g_native.powerModel_OnIconClicked)
+                               ? L"native"
+                               : L"link only");
+                    g_systemTrayHooked = true;
+                    if (apply) Wh_ApplyHookOperations();
+                    return true;
+                }
+                Wh_Log(L"No system tray types in %s", name);
+            }
+        }
+    }
+    return g_systemTrayHooked;
+}
 
 bool HookSystemTray(HMODULE module) {
 #define SYM_PRODUCE(cls, itf, method) \
@@ -1356,7 +1522,21 @@ bool HookSystemTray(HMODULE module) {
         {{SYM_GUID(L"IIconContentViewModel")}, (void**)&g_native.IIconContentViewModel, nullptr, true},
         {{SYM_GUID(L"ITextIconContentViewModel")}, (void**)&g_native.ITextIconContentViewModel, nullptr, true},
         {{SYM_GUID(L"ITextIconContent")}, (void**)&g_native.ITextIconContent, nullptr, true},
-        {{SYM_GUID(L"IBatteryIconContent")}, (void**)&g_native.IBatteryIconContent, nullptr, true},
+        {{SYM_GUID(L"IIconDataModel")}, (void**)&g_native.IIconDataModel, nullptr, true},
+        {{SYM_PRODUCE(L"NetworkSystemTrayIconDataModel", L"IIconDataModel", L"OnIconClicked(void *)")},
+         &g_native.networkModel_OnIconClicked, nullptr, true},
+        {{SYM_PRODUCE(L"VolumeSystemTrayIconDataModel", L"IIconDataModel", L"OnIconClicked(void *)")},
+         &g_native.volumeModel_OnIconClicked, nullptr, true},
+        {{SYM_PRODUCE(L"PowerSystemTrayIconDataModel", L"IIconDataModel", L"OnIconClicked(void *)")},
+         &g_native.powerModel_OnIconClicked, nullptr, true},
+        {{L"auto __cdecl winrt::make<struct winrt::SystemTray::implementation::IconClickedEventArgs,"
+          L"struct winrt::guid const &,struct winrt::Windows::Foundation::Point const &,"
+          L"struct winrt::Windows::Foundation::Rect const &,bool &,bool &,bool &,"
+          L"enum winrt::WindowsUdk::UI::Shell::InputDeviceKind const &>("
+          L"struct winrt::guid const &,struct winrt::Windows::Foundation::Point const &,"
+          L"struct winrt::Windows::Foundation::Rect const &,bool &,bool &,bool &,"
+          L"enum winrt::WindowsUdk::UI::Shell::InputDeviceKind const &)"},
+         (void**)&g_native.makeIconClickedEventArgs, nullptr, true},
         {{SYM_PRODUCE(L"IconViewModel", L"IIconViewModel", L"get_Configuration(void * *)")},
          &g_native.viewModel_get_Configuration},
         {{SYM_PRODUCE(L"IconViewModel", L"IIconViewModel", L"get_ContentVM(void * *)")},
@@ -1371,8 +1551,6 @@ bool HookSystemTray(HMODULE module) {
          &g_native.batteryContent_put_ViewModel},
         {{SYM_PRODUCE(L"TextIconContent", L"ITextIconContent", L"put_GlyphFontSize(double)")},
          &g_native.textContent_put_GlyphFontSize, nullptr, true},
-        {{SYM_PRODUCE(L"BatteryIconContent", L"IBatteryIconContent", L"put_GlyphFontSize(double)")},
-         &g_native.batteryContent_put_GlyphFontSize, nullptr, true},
         {{SYM_PRODUCE(L"TextIconContentViewModel", L"IIconContentViewModel", L"get_ToolTipText(void * *)")},
          &g_native.contentVM_get_ToolTipText, nullptr, true},
         {{SYM_PRODUCE(L"TextIconContentViewModel", L"IIconContentViewModel", L"get_AutomationPropertyName(void * *)")},
@@ -1388,11 +1566,7 @@ bool HookSystemTray(HMODULE module) {
     };
 #undef SYM_PRODUCE
 #undef SYM_GUID
-    if (!WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks))) {
-        Wh_Log(L"System tray symbols not found");
-        return false;
-    }
-    return true;
+    return WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks));
 }
 
 bool HookTaskbar() {
@@ -1415,9 +1589,12 @@ using LoadLibraryExW_t = decltype(&LoadLibraryExW);
 LoadLibraryExW_t LoadLibraryExW_Original;
 HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR name, HANDLE file, DWORD flags) {
     HMODULE module = LoadLibraryExW_Original(name, file, flags);
-    if (module && !g_systemTrayHooked && module == SystemTrayModule() && !g_systemTrayHooked.exchange(true)) {
-        Wh_Log(L"Loaded %s", name);
-        if (HookSystemTray(module)) Wh_ApplyHookOperations();
+    // Only for the load of a module the types may live in: other libraries are also loaded from DllMain,
+    // under the loader lock, where looking up symbols can deadlock.
+    if (module && !g_systemTrayHooked && !g_unloading &&
+        std::any_of(std::begin(kSystemTrayModules), std::end(kSystemTrayModules),
+                    [module](PCWSTR m) { return GetModuleHandle(m) == module; })) {
+        TryHookSystemTray(true);
     }
     return module;
 }
@@ -1431,10 +1608,7 @@ BOOL Wh_ModInit() {
         Wh_Log(L"taskbar.dll symbols not found");
         return FALSE;
     }
-    if (HMODULE module = SystemTrayModule()) {
-        g_systemTrayHooked = true;
-        if (!HookSystemTray(module)) return FALSE;
-    } else {
+    if (!TryHookSystemTray(false)) {
         Wh_Log(L"System tray module not loaded yet");
         auto loadLibrary = (LoadLibraryExW_t)GetProcAddress(GetModuleHandle(L"kernelbase.dll"), "LoadLibraryExW");
         WindhawkUtils::SetFunctionHook(loadLibrary, LoadLibraryExW_Hook, &LoadLibraryExW_Original);
@@ -1443,11 +1617,7 @@ BOOL Wh_ModInit() {
 }
 
 void Wh_ModAfterInit() {
-    if (!g_systemTrayHooked) {
-        if (HMODULE module = SystemTrayModule(); module && !g_systemTrayHooked.exchange(true)) {
-            if (HookSystemTray(module)) Wh_ApplyHookOperations();
-        }
-    }
+    if (!g_systemTrayHooked) TryHookSystemTray(true);
     if (HasButton(Kind::Bluetooth)) WatchBluetooth();
     RunOnTaskbarThread(Start);
 }

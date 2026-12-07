@@ -10,7 +10,7 @@ tray (network, sound, battery) into separate buttons, one per icon, on every tas
   opens the classic Sound window, and "Perform speed test" opens speedtest.net (can be changed).
 - The mouse wheel over the sound button changes the volume, and a middle click mutes it. A middle
   click on Bluetooth turns it on or off. Each of these can be turned off.
-- Icon size and button width can be changed.
+- Icon size (for all buttons or each one) and button width can be changed.
 - Works on all monitors, at the top or bottom of the screen, with small or normal taskbar icons and
   at any display scale. Secondary monitors need the
   [Taskbar multi-tray](https://windhawk.net/mods/taskbar-multi-tray) mod, because Windows shows no
@@ -32,6 +32,7 @@ When the mod is disabled, the original button comes back.
 | --- | --- |
 | Buttons, in order | Network, Sound, Battery |
 | Icon size | 115% of the original |
+| Icon size of each button | Battery 100%, others as Icon size |
 | Button width | Automatic |
 | Taskbars | All taskbars |
 | Network click opens | Network list |
