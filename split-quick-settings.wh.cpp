@@ -62,6 +62,18 @@ is disabled.
 - iconSize: 115
   $name: Icon size, %
   $description: 100 is the size of the original icons
+- iconSizes:
+  - network: 0
+  - sound: 0
+  - battery: 100
+  - bluetooth: 0
+  - quickSettings: 0
+  - project: 0
+  - cast: 0
+  $name: Icon size of each button, %
+  $description: >-
+    Overrides Icon size for one button; 0 uses Icon size. The battery icon is
+    wider than the others, so it looks bigger at the same size.
 - buttonWidth: 0
   $name: Button width
   $description: >-
@@ -174,6 +186,7 @@ const KindInfo& Info(Kind k) { return kKinds[(int)k]; }
 struct Settings {
     std::vector<Kind> buttons;
     double iconScale = 1.15;
+    double kindScale[std::size(kKinds)] = {};  // 0: iconScale
     int buttonWidth = 0;
     bool primaryOnly = false;
     bool networkOpensQuickSettings = false;
@@ -209,6 +222,10 @@ void LoadSettings() {
     }
     int size = Wh_GetIntSetting(L"iconSize");
     s.iconScale = std::clamp(size, 50, 300) / 100.0;
+    for (size_t k = 0; k < std::size(kKinds); k++) {
+        int v = Wh_GetIntSetting((std::wstring(L"iconSizes.") + kKinds[k].id).c_str());
+        s.kindScale[k] = v > 0 ? std::clamp(v, 50, 300) / 100.0 : 0;
+    }
     s.buttonWidth = std::clamp(Wh_GetIntSetting(L"buttonWidth"), 0, 200);
     s.primaryOnly = StringSetting(L"taskbars") == L"primary";
     s.networkOpensQuickSettings = StringSetting(L"network.click") == L"quickSettings";
@@ -303,7 +320,6 @@ struct Native {
     GUID* IIconContentViewModel = nullptr;
     GUID* ITextIconContentViewModel = nullptr;
     GUID* ITextIconContent = nullptr;
-    GUID* IBatteryIconContent = nullptr;
     void* viewModel_get_Configuration = nullptr;
     void* viewModel_get_ContentVM = nullptr;
     void* viewModel_get_GlyphFontSize = nullptr;
@@ -311,7 +327,6 @@ struct Native {
     void* textContent_put_ViewModel = nullptr;
     void* batteryContent_put_ViewModel = nullptr;
     void* textContent_put_GlyphFontSize = nullptr;
-    void* batteryContent_put_GlyphFontSize = nullptr;
     void* contentVM_get_ToolTipText = nullptr;
     void* contentVM_get_AutomationPropertyName = nullptr;
     void* textContentVM_get_ContextMenu = nullptr;
@@ -720,13 +735,47 @@ double BaseGlyphSize(Tray const& t) {
     return 16;
 }
 
+double IconScale(Kind k) {
+    double v = g_settings.kindScale[(int)k];
+    return v > 0 ? v : g_settings.iconScale;
+}
+
+// The battery content view ignores its GlyphFontSize: its glyph text blocks (in a Grid; the
+// percent text sits in the StackPanel) keep their own size. Scale them from that size, kept in
+// their Tag, and again whenever the system sets it back.
+void ScaleBatteryGlyphs(DependencyObject const& o) {
+    int n = Media::VisualTreeHelper::GetChildrenCount(o);
+    for (int i = 0; i < n; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(o, i);
+        auto text = child.try_as<Controls::TextBlock>();
+        if (!text || !o.try_as<Controls::Grid>()) {
+            ScaleBatteryGlyphs(child);
+            continue;
+        }
+        if (!text.Tag()) {
+            text.Tag(winrt::box_value(text.FontSize()));
+            text.RegisterPropertyChangedCallback(Controls::TextBlock::FontSizeProperty(), [](auto&& sender, auto&&) {
+                auto text = sender.template as<Controls::TextBlock>();
+                double want = winrt::unbox_value_or<double>(text.Tag(), 0) * IconScale(Kind::Battery);
+                double now = text.FontSize();
+                // The size is stored as a float, so ours comes back slightly off.
+                if (g_unloading || std::abs(now - want) < 0.01 || now <= 0) return;
+                text.Tag(winrt::box_value(now));  // the system's new size
+                text.FontSize(now * IconScale(Kind::Battery));
+            });
+        }
+        double base = winrt::unbox_value_or<double>(text.Tag(), 16);
+        text.FontSize(base * IconScale(Kind::Battery));
+        Wh_Log(L"Battery glyph %.1f -> %.1f", base, text.FontSize());
+    }
+}
+
 void ApplySize(Tray& t, Button& b) {
-    double size = t.glyphSize * g_settings.iconScale;
-    if (b.contentVM) {
-        bool battery = b.kind == Kind::Battery;
-        AbiCall(b.icon, battery ? g_native.IBatteryIconContent : g_native.ITextIconContent,
-                battery ? g_native.batteryContent_put_GlyphFontSize : g_native.textContent_put_GlyphFontSize,
-                size);
+    double size = t.glyphSize * IconScale(b.kind);
+    if (b.kind == Kind::Battery) {
+        ScaleBatteryGlyphs(b.icon);
+    } else if (b.contentVM) {
+        AbiCall(b.icon, g_native.ITextIconContent, g_native.textContent_put_GlyphFontSize, size);
     } else if (auto box = b.icon.try_as<Controls::Grid>()) {
         auto text = box.Children().GetAt(0).as<Controls::TextBlock>();
         text.FontSize(size);
@@ -742,21 +791,23 @@ void ApplySize(Tray& t, Button& b) {
 // Our glyphs sit in a box of the same size as the system icons' content view, so they are placed
 // (and rounded to pixels) exactly like the system icons next to them.
 void MatchOwnIcons(Tray& t) {
-    double width = 0, height = 0;
+    double width = 0, height = 0, scale = 0;
     for (auto& b : t.buttons) {
         if (b.contentVM && b.kind != Kind::Battery && b.icon.ActualWidth() > 0) {
             width = b.icon.ActualWidth();
             height = b.icon.ActualHeight();
+            scale = IconScale(b.kind);
             break;
         }
     }
     for (auto& b : t.buttons) {
         if (b.contentVM) continue;
-        if (width > 0) {
+        // A glyph bigger than the system icon would be clipped by its box.
+        if (width > 0 && IconScale(b.kind) <= scale) {
             b.icon.Width(width);
             b.icon.Height(height);
         } else {
-            b.icon.Width(std::round(t.glyphSize * g_settings.iconScale) + 8);
+            b.icon.Width(std::round(t.glyphSize * IconScale(b.kind)) + 8);
             b.icon.ClearValue(FrameworkElement::HeightProperty());
         }
     }
@@ -967,6 +1018,7 @@ FrameworkElement CreateIcon(Button& b) {
         winrt::check_hresult(hr);
         // Input goes to our button only: the system icon's own click and menu handling stays out.
         view.IsHitTestVisible(false);
+        if (battery) view.Loaded([](auto&& sender, auto&&) { ScaleBatteryGlyphs(sender.template as<DependencyObject>()); });
         if (auto control = view.try_as<Controls::Control>()) control.IsTabStop(false);
         return view;
     }
@@ -1470,7 +1522,6 @@ bool HookSystemTray(HMODULE module) {
         {{SYM_GUID(L"IIconContentViewModel")}, (void**)&g_native.IIconContentViewModel, nullptr, true},
         {{SYM_GUID(L"ITextIconContentViewModel")}, (void**)&g_native.ITextIconContentViewModel, nullptr, true},
         {{SYM_GUID(L"ITextIconContent")}, (void**)&g_native.ITextIconContent, nullptr, true},
-        {{SYM_GUID(L"IBatteryIconContent")}, (void**)&g_native.IBatteryIconContent, nullptr, true},
         {{SYM_GUID(L"IIconDataModel")}, (void**)&g_native.IIconDataModel, nullptr, true},
         {{SYM_PRODUCE(L"NetworkSystemTrayIconDataModel", L"IIconDataModel", L"OnIconClicked(void *)")},
          &g_native.networkModel_OnIconClicked, nullptr, true},
@@ -1500,8 +1551,6 @@ bool HookSystemTray(HMODULE module) {
          &g_native.batteryContent_put_ViewModel},
         {{SYM_PRODUCE(L"TextIconContent", L"ITextIconContent", L"put_GlyphFontSize(double)")},
          &g_native.textContent_put_GlyphFontSize, nullptr, true},
-        {{SYM_PRODUCE(L"BatteryIconContent", L"IBatteryIconContent", L"put_GlyphFontSize(double)")},
-         &g_native.batteryContent_put_GlyphFontSize, nullptr, true},
         {{SYM_PRODUCE(L"TextIconContentViewModel", L"IIconContentViewModel", L"get_ToolTipText(void * *)")},
          &g_native.contentVM_get_ToolTipText, nullptr, true},
         {{SYM_PRODUCE(L"TextIconContentViewModel", L"IIconContentViewModel", L"get_AutomationPropertyName(void * *)")},
