@@ -647,8 +647,38 @@ void ApplySize(Tray& t, Button& b) {
         AbiCall(b.icon, battery ? g_native.IBatteryIconContent : g_native.ITextIconContent,
                 battery ? g_native.batteryContent_put_GlyphFontSize : g_native.textContent_put_GlyphFontSize,
                 size);
-    } else if (auto text = b.icon.try_as<Controls::TextBlock>()) {
+    } else if (auto box = b.icon.try_as<Controls::Grid>()) {
+        auto text = box.Children().GetAt(0).as<Controls::TextBlock>();
         text.FontSize(size);
+        // The Bluetooth glyph's ink sits left of its advance box's centre.
+        if (b.kind == Kind::Bluetooth) {
+            Media::TranslateTransform shift;
+            shift.X(std::round(size * 0.07));
+            text.RenderTransform(shift);
+        }
+    }
+}
+
+// Our glyphs sit in a box of the same size as the system icons' content view, so they are placed
+// (and rounded to pixels) exactly like the system icons next to them.
+void MatchOwnIcons(Tray& t) {
+    double width = 0, height = 0;
+    for (auto& b : t.buttons) {
+        if (b.contentVM && b.kind != Kind::Battery && b.icon.ActualWidth() > 0) {
+            width = b.icon.ActualWidth();
+            height = b.icon.ActualHeight();
+            break;
+        }
+    }
+    for (auto& b : t.buttons) {
+        if (b.contentVM) continue;
+        if (width > 0) {
+            b.icon.Width(width);
+            b.icon.Height(height);
+        } else {
+            b.icon.Width(std::round(t.glyphSize * g_settings.iconScale) + 8);
+            b.icon.ClearValue(FrameworkElement::HeightProperty());
+        }
     }
 }
 
@@ -840,8 +870,10 @@ FrameworkElement CreateIcon(Button& b) {
     text.FontFamily(Media::FontFamily(L"Segoe Fluent Icons"));
     text.VerticalAlignment(VerticalAlignment::Center);
     text.HorizontalAlignment(HorizontalAlignment::Center);
-    text.IsHitTestVisible(false);
-    return text;
+    Controls::Grid box;
+    box.Children().Append(text);
+    box.IsHitTestVisible(false);
+    return box;
 }
 
 void BuildButton(Tray& t, Kind kind, wf::IInspectable const& item) {
@@ -904,6 +936,13 @@ void BuildButton(Tray& t, Kind kind, wf::IInspectable const& item) {
     if (kind == Kind::Bluetooth) {
         added.icon.Opacity(g_bluetoothState == 0 ? 0.45 : 1.0);
     }
+    if (added.contentVM) {
+        added.icon.SizeChanged([wnd = t.wnd](auto const&, auto const&) {
+            for (auto& t : g_trays) {
+                if (t->wnd == wnd) MatchOwnIcons(*t);
+            }
+        });
+    }
     t.panel.Children().Append(added.root);
 }
 
@@ -936,6 +975,7 @@ void BuildButtons(Tray& t) {
         }
         BuildButton(t, kind, item);
     }
+    MatchOwnIcons(t);
 }
 
 Tray* FindTrayByOriginal(DependencyObject const& ccb) {
@@ -999,6 +1039,8 @@ void RemoveAll() {
     for (auto& t : g_trays) RemoveTray(*t);
     g_trays.clear();
 }
+
+
 
 void QueueSync();
 
