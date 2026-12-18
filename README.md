@@ -7,6 +7,10 @@ tray (network, sound, battery) into separate buttons, one per icon, on every tas
 | --- | --- | --- |
 | ![One Quick Settings button](docs/before.png) | ![Separate network, sound and battery buttons](docs/after.png) | ![Network, sound, battery, Bluetooth, Quick Settings, Project and Cast buttons](docs/all-buttons.png) |
 
+| Button width: automatic | Button width: 24 | Button width: 40 | Order: battery, sound, network |
+| --- | --- | --- | --- |
+| ![Buttons with automatic width](docs/after.png) | ![Buttons 24 pixels wide, icons closer together](docs/gap-24.png) | ![Buttons 40 pixels wide, icons further apart](docs/gap-40.png) | ![Battery, sound and network buttons in reversed order](docs/order.png) |
+
 - Network, sound and battery buttons show the system's own icons, so they look and change exactly
   like the original ones.
 - You can add Bluetooth, Quick Settings, Project and Cast buttons, and set their order.
