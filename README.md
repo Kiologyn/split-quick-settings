@@ -3,6 +3,10 @@
 A [Windhawk](https://windhawk.net) mod for Windows 11. It splits the Quick Settings button in the
 tray (network, sound, battery) into separate buttons, one per icon, on every taskbar.
 
+| Without the mod | With the mod | All buttons added |
+| --- | --- | --- |
+| ![One Quick Settings button](docs/before.png) | ![Separate network, sound and battery buttons](docs/after.png) | ![Network, sound, battery, Bluetooth, Quick Settings, Project and Cast buttons](docs/all-buttons.png) |
+
 - Network, sound and battery buttons show the system's own icons, so they look and change exactly
   like the original ones.
 - You can add Bluetooth, Quick Settings, Project and Cast buttons, and set their order.
