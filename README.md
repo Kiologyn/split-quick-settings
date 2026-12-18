@@ -14,29 +14,13 @@ tray (network, sound, battery) into separate buttons, one per icon, on every tas
   opens the classic Sound window, and "Perform speed test" opens speedtest.net (can be changed).
 - The mouse wheel over the sound button changes the volume, and a middle click mutes it. A middle
   click on Bluetooth turns it on or off. Each of these can be turned off.
-- Icon size (for all buttons or each one) and button width, which sets the gap between the icons,
-  can be changed.
+- Icon size (for all buttons or each one) and button width can be changed.
 - Works on all monitors, at the top or bottom of the screen, with small or normal taskbar icons and
   at any display scale. Secondary monitors need the
   [Taskbar multi-tray](https://windhawk.net/mods/taskbar-multi-tray) mod, because Windows shows no
   tray there.
 
 When the mod is disabled, the original button comes back.
-
-## Order and gap
-
-- The buttons stand where the original button was, in the order of the **Buttons** list, left to
-  right. To change the order, pick another button in a row of the list; add a row to add a button,
-  remove a row to hide one. A button listed twice is shown once, at its first place.
-- Network, sound and battery buttons appear only where Windows shows those icons: there is no
-  battery button on a computer without a battery.
-- There is no separate gap setting: the gap between the icons comes from **Button width**.
-  - 0 (automatic): each button is as wide as its icon plus the usual room on both sides, the same
-    as other tray icons have. The battery icon is wider, so its button is wider too.
-  - Any other value: all buttons get this width, with the icon centred. Smaller values bring the
-    icons closer together, larger ones spread them apart. The value is in pixels at 100% display
-    scale (up to 200) and grows with the scale.
-  - The sound button with the volume percent shown grows when the text needs more room.
 
 ## Install
 
