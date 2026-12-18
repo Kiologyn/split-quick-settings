@@ -31,6 +31,11 @@ charging). Bluetooth, Quick Settings, Project and Cast buttons can be added.
 - **Mouse wheel** over the sound button changes the volume, **middle click**
   mutes it. Middle click on Bluetooth turns it on or off. Each can be turned
   off.
+- **Order**: the buttons stand where the original button was, in the order of
+  the Buttons list, left to right; to reorder, pick another button in a row.
+- **Gap**: the gap between the icons comes from Button width. Automatic gives
+  each icon the usual room; a fixed width centres every icon in it, so smaller
+  values bring the icons closer together.
 - Works on all taskbars and monitors (with
   [Taskbar multi-tray](https://windhawk.net/mods/taskbar-multi-tray) for
   secondary monitors), at the top or bottom of the screen, with small or
@@ -49,7 +54,8 @@ is disabled.
   - battery
   $name: Buttons
   $description: >-
-    In order, left to right. Network, sound and battery are shown only where
+    In order, left to right; to reorder, pick another button in a row. A button
+    listed twice is shown once. Network, sound and battery are shown only where
     Windows shows them (no battery button on a desktop without a battery).
   $options:
   - network: Network
@@ -77,8 +83,9 @@ is disabled.
 - buttonWidth: 0
   $name: Button width
   $description: >-
-    The same for all buttons, in pixels at 100% display scale. 0: automatic,
-    the icon's width plus the usual room around it.
+    Sets the gap between the icons. The same for all buttons, in pixels at 100%
+    display scale, with the icon centred: smaller values bring the icons closer
+    together. 0: automatic, the icon's width plus the usual room around it.
 - taskbars: all
   $name: Taskbars
   $options:
